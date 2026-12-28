@@ -53,9 +53,8 @@ func notify(items, prevItems []zabbixmonItem) {
 
 		for _, item := range newItems {
 			slog.Debug("", slog.String("type", "new_item"), slog.String("item", fmt.Sprintf("%#v", item)))
-			if err := beeep.Notify(fmt.Sprintf("%s - %s", item.Status, item.Host), item.Description, "assets/information.png"); err != nil {
-				slog.Error(err.Error(), slog.String("scope", "sending notification"))
-				os.Exit(1)
+			if err := beeep.Notify(fmt.Sprintf("%s - %s", item.Status, item.Host), item.Description, ""); err != nil {
+				slog.Warn(err.Error(), slog.String("scope", "sending notification"))
 			}
 		}
 	}

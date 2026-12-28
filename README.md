@@ -36,8 +36,10 @@ Flags:
   -m, --min-severity string   minimum trigger severity
   -n, --notify                enable notifications
   -p, --password string       zabbix password
-  -r, --refresh int           data refreshing interval
+  -r, --refresh int           data refreshing interval, 0 disables
   -s, --server string         zabbix server url
+  -k, --server-insecure       do not check tls certificate
+  -u, --username string       zabbix username
 ```
 
 ## Configuration
@@ -49,6 +51,17 @@ Copy [config.dist.toml](config.dist.toml) in one of these locations:
 * `$HOME/.config/zabbixmon/config.toml`
 * `$HOME/.zabbixmon/config.toml`
 * `./config.toml`
+
+## Environment
+
+Every setting can also be provided with a `ZXMON_`-prefixed environment variable, which is handy to avoid passing the password on the command line:
+
+```
+ZXMON_SERVER=https://zabbix.example.com
+ZXMON_USERNAME=myuser
+ZXMON_PASSWORD=mypassword
+zabbixmon
+```
 
 ## Demo
 

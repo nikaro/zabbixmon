@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/fabiang/go-zabbix"
 	"github.com/samber/lo"
@@ -22,7 +22,7 @@ var triggerSeverity = map[string]int{
 	"critical":    zabbix.TriggerSeverityDisaster,
 }
 
-var hostAvalability = map[string]int{
+var hostAvailability = map[string]int{
 	"UNKNOWN":     zabbix.HostInterfaceAvailabilityUnknown,
 	"AVAILABLE":   zabbix.HostInterfaceAvailabilityAvailable,
 	"UNAVAILABLE": zabbix.HostInterfaceAvailabilityUnavailable,
@@ -37,28 +37,29 @@ type zabbixmonItem struct {
 	Url         string `json:"url"`
 }
 
-func getSession(server string, username string, password string, insecure bool) *zabbix.Session {
-	// authenticate to zabbix server
+// getSession authenticates to the zabbix server
+func getSession(server string, username string, password string, insecure bool) (*zabbix.Session, error) {
 	client := &http.Client{
+		// bound every api call so a hung server cannot freeze the app
+		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
 				InsecureSkipVerify: insecure,
 			},
 		},
 	}
-	session, sessionErr := zabbix.CreateClient(server+"/api_jsonrpc.php").
+	session, err := zabbix.CreateClient(server+"/api_jsonrpc.php").
 		WithHTTPClient(client).
 		WithCredentials(username, password).
 		Connect()
-	if sessionErr != nil {
-		slog.Error("cannot authenticate", slog.String("error", sessionErr.Error()))
-		os.Exit(1)
+	if err != nil {
+		return nil, fmt.Errorf("cannot authenticate: %w", err)
 	}
 
-	return session
+	return session, nil
 }
 
-func getTriggers(zapi *zabbix.Session, minSeverity string) (triggerItemsUnack []zabbixmonItem, triggerItemsAck []zabbixmonItem) {
+func getTriggers(zapi *zabbix.Session, minSeverity string) (triggerItemsUnack, triggerItemsAck []zabbixmonItem, err error) {
 	server := zapi.URL[:strings.LastIndex(zapi.URL, "/")]
 
 	// query triggers with unresolved problems
@@ -78,8 +79,7 @@ func getTriggers(zapi *zabbix.Session, minSeverity string) (triggerItemsUnack []
 	}
 	triggers, err := zapi.GetTriggers(triggerParams)
 	if err != nil {
-		slog.Error("cannot get triggers", slog.String("error", err.Error()))
-		os.Exit(1)
+		return nil, nil, fmt.Errorf("cannot get triggers: %w", err)
 	}
 	slog.Debug(
 		"",
@@ -88,20 +88,25 @@ func getTriggers(zapi *zabbix.Session, minSeverity string) (triggerItemsUnack []
 		slog.String("triggers", fmt.Sprintf("%#v", triggers)),
 	)
 
-	// ensure we only have currently in problem state
-	triggers = lo.Filter(triggers, func(x zabbix.Trigger, _ int) bool { return x.LastEvent.Value == 1 })
+	// ensure we only have currently in problem state, skipping triggers without last event
+	triggers = lo.Filter(triggers, func(x zabbix.Trigger, _ int) bool {
+		return x.LastEvent != nil && x.LastEvent.Value == 1
+	})
 
-	// tranform triggers into structured items
+	// transform triggers into structured items
 	severity := lo.Invert(triggerSeverity)
-	triggerItemsAll := lo.Map(triggers, func(x zabbix.Trigger, _ int) zabbixmonItem {
+	triggerItemsAll := lo.FilterMap(triggers, func(x zabbix.Trigger, _ int) (zabbixmonItem, bool) {
+		if len(x.Hosts) == 0 {
+			return zabbixmonItem{}, false
+		}
 		return zabbixmonItem{
 			Host:        x.Hosts[0].Hostname,
 			Status:      strings.ToUpper(severity[x.Severity]),
 			Description: x.Description,
-			Time:        x.LastEvent.Timestamp().Format("2006-01-02 15:04"),
+			Time:        time.Time(x.LastEvent.Timestamp).Format("2006-01-02 15:04"),
 			Ack:         bool(x.LastEvent.Acknowledged),
 			Url:         fmt.Sprintf("%s/tr_events.php?triggerid=%s&eventid=%s", server, x.TriggerID, x.LastEvent.EventID),
-		}
+		}, true
 	})
 	slog.Debug(
 		"",
@@ -128,23 +133,22 @@ func getTriggers(zapi *zabbix.Session, minSeverity string) (triggerItemsUnack []
 		slog.String("items", fmt.Sprintf("%#v", triggerItemsAck)),
 	)
 
-	return triggerItemsUnack, triggerItemsAck
+	return triggerItemsUnack, triggerItemsAck, nil
 }
 
-func getHosts(zapi *zabbix.Session) (hostItemsUnavailable []zabbixmonItem, hostItemsUnknown []zabbixmonItem) {
+func getHosts(zapi *zabbix.Session) (hostItemsUnavailable, hostItemsUnknown []zabbixmonItem, err error) {
 	server := zapi.URL[:strings.LastIndex(zapi.URL, "/")]
 
 	// query hosts with problems
 	hostParams := zabbix.HostGetParams{
 		GetParameters: zabbix.GetParameters{
-			Filter:       map[string]interface{}{"available": []int{hostAvalability["UNKNOWN"], hostAvalability["UNAVAILABLE"]}},
+			Filter:       map[string]interface{}{"available": []int{hostAvailability["UNKNOWN"], hostAvailability["UNAVAILABLE"]}},
 			OutputFields: []string{"hostid", "host", "available"},
 		},
 	}
 	hosts, err := zapi.GetHosts(hostParams)
 	if err != nil {
-		slog.Error("cannot get hosts", slog.String("error", err.Error()))
-		os.Exit(1)
+		return nil, nil, fmt.Errorf("cannot get hosts: %w", err)
 	}
 	slog.Debug(
 		"",
@@ -153,8 +157,8 @@ func getHosts(zapi *zabbix.Session) (hostItemsUnavailable []zabbixmonItem, hostI
 		slog.String("items", fmt.Sprintf("%#v", hosts)),
 	)
 
-	// tranform hosts into structured items
-	availability := lo.Invert(hostAvalability)
+	// transform hosts into structured items
+	availability := lo.Invert(hostAvailability)
 	hostItemsAll := lo.Map(hosts, func(x zabbix.Host, _ int) zabbixmonItem {
 		return zabbixmonItem{
 			Host:        x.Hostname,
@@ -190,35 +194,49 @@ func getHosts(zapi *zabbix.Session) (hostItemsUnavailable []zabbixmonItem, hostI
 		slog.String("items", fmt.Sprintf("%#v", hostItemsUnknown)),
 	)
 
-	return hostItemsUnavailable, hostItemsUnknown
+	return hostItemsUnavailable, hostItemsUnknown, nil
 }
 
-func getItems(zapi *zabbix.Session, itemTypes []string, minSeverity string, grep string) (items []zabbixmonItem) {
+func getItems(zapi *zabbix.Session, itemTypes []string, minSeverity string, grep string) ([]zabbixmonItem, error) {
+	var items []zabbixmonItem
+
 	// get triggers
-	triggerItemsUnack, triggerItemsAck := getTriggers(zapi, minSeverity)
-	if present := lo.Contains(itemTypes, "unack"); present {
+	triggerItemsUnack, triggerItemsAck, err := getTriggers(zapi, minSeverity)
+	if err != nil {
+		return nil, err
+	}
+	if lo.Contains(itemTypes, "unack") {
 		items = append(items, triggerItemsUnack...)
 	}
-	if present := lo.Contains(itemTypes, "ack"); present {
+	if lo.Contains(itemTypes, "ack") {
 		items = append(items, triggerItemsAck...)
 	}
 
 	// get hosts
-	hostItemsUnavailable, hostItemsUnknown := getHosts(zapi)
-	if present := lo.Contains(itemTypes, "down"); present {
+	hostItemsUnavailable, hostItemsUnknown, err := getHosts(zapi)
+	if err != nil {
+		return nil, err
+	}
+	if lo.Contains(itemTypes, "down") {
 		items = append(items, hostItemsUnavailable...)
 	}
-	if present := lo.Contains(itemTypes, "unknown"); present {
+	if lo.Contains(itemTypes, "unknown") {
 		items = append(items, hostItemsUnknown...)
 	}
 
-	// filter items on hostnames
-	if grep != "" {
-		hostRegexp := regexp.MustCompile(grep)
-		items = lo.Filter(items, func(x zabbixmonItem, _ int) bool {
-			return hostRegexp.MatchString(x.Host)
-		})
-	}
+	items = filterByHostname(items, grep)
 
-	return items
+	return items, nil
+}
+
+// filterByHostname keeps items whose host matches the grep pattern, all items when the pattern is empty
+func filterByHostname(items []zabbixmonItem, grep string) []zabbixmonItem {
+	if grep == "" {
+		return items
+	}
+	// the pattern is validated at startup in initConfig
+	hostRegexp := regexp.MustCompile(grep)
+	return lo.Filter(items, func(x zabbixmonItem, _ int) bool {
+		return hostRegexp.MatchString(x.Host)
+	})
 }

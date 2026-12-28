@@ -3,8 +3,11 @@ server = "https://zabbix.example.com"
 username = "myuser"
 password = "mypassword"
 
-# logging levels: debug, info, warning, error
-log-level = "warning"
+# do not check server tls certificate
+server-insecure = false
+
+# enable debug logs
+debug = false
 
 # filter types of alerts
 item-types = ["down", "unack", "ack", "unknown"]
@@ -12,8 +15,11 @@ item-types = ["down", "unack", "ack", "unknown"]
 # minimum trigger severities: unknown, information, warning, average, high, critical
 min-severity = "average"
 
-# refresh data every N seconds
+# refresh data every N seconds, 0 disables automatic refresh
 refresh = 60
 
 # enable notifications
 notify = false
+
+# regexp to filter items on hostname
+grep = ""

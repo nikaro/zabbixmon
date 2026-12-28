@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"regexp"
+	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -41,7 +43,7 @@ func init() {
 	rootCmd.Flags().BoolP("server-insecure", "k", false, "do not check tls certificate")
 	rootCmd.Flags().StringP("username", "u", "", "zabbix username")
 	rootCmd.Flags().StringP("password", "p", "", "zabbix password")
-	rootCmd.Flags().IntP("refresh", "r", 0, "data refreshing interval")
+	rootCmd.Flags().IntP("refresh", "r", 0, "data refreshing interval, 0 disables")
 	rootCmd.Flags().BoolP("notify", "n", false, "enable notifications")
 	rootCmd.Flags().StringP("min-severity", "m", "", "minimum trigger severity")
 	rootCmd.Flags().StringSliceP("item-types", "i", nil, "items state types")
@@ -83,6 +85,7 @@ func initConfig() {
 
 	// bind environment variables
 	viper.SetEnvPrefix("zxmon")
+	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
 	viper.AutomaticEnv()
 
 	// read config
@@ -113,6 +116,14 @@ func initConfig() {
 		Notify:         viper.GetBool("notify"),
 		Grep:           viper.GetString("grep"),
 	}
+
+	// validate the regexp early so a bad pattern fails at startup, not on every refresh
+	if config.Grep != "" {
+		if _, err := regexp.Compile(config.Grep); err != nil {
+			slog.Error("invalid grep regexp", slog.String("error", err.Error()), slog.String("scope", "config"))
+			os.Exit(1)
+		}
+	}
 }
 
 func run(cmd *cobra.Command, args []string) {
@@ -123,14 +134,20 @@ func run(cmd *cobra.Command, args []string) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, loggerOpts))
 	slog.SetDefault(logger)
 
-	// dump settings in logs
-	slog.Debug("", slog.String("type", "settings"), slog.String("settings", fmt.Sprintf("%#v", config)))
+	// dump settings in logs, with the password redacted
+	settings := *config
+	settings.Password = "[redacted]"
+	slog.Debug("", slog.String("type", "settings"), slog.String("settings", fmt.Sprintf("%#v", settings)))
 
-	// intialize model
-	m := initModel()
+	// initialize model
+	m, err := initModel()
+	if err != nil {
+		slog.Error(err.Error(), slog.String("scope", "initializing"))
+		os.Exit(1)
+	}
 
 	// dump json if output is redirected
-	dumpJsonIfRedirect(getItems(m.zapi, config.ItemTypes, config.MinSeverity, config.Grep))
+	dumpJsonIfRedirect(m.items)
 
 	// start ui
 	if _, err := tea.NewProgram(m).Run(); err != nil {
