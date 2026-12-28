@@ -1,3 +1,0 @@
-[tool.commitizen]
-version = "0.9.22"
-update_changelog_on_bump = true
